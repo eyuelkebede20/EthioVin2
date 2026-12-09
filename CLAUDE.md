@@ -16,6 +16,8 @@ Working detail lives in dedicated chapters so this file stays uncluttered:
 | `claude.milestone2.md` | **M2 detail** — new tables/middleware/services/routes, the `web/` Next.js app + design system, stubs/handoffs. Read before touching M2 code. |
 | `MILESTONE_2_PLAN.md` | The M2 CEO plan + 11-section review (architecture, security, sequencing, failure registry). |
 | `claude.report.md` | M2 progress report — what shipped, what's stubbed, the handoffs. |
+| `claude.milestone3.md` | **M3 detail** — the public API platform: API keys, credit metering, Chapa billing, promo codes, the `/v1` contract, landing page + developer dashboard. Read before touching M3 code. |
+| `API_REFERENCE.md` | The public, developer-facing `/v1` contract (auth, endpoints, errors, credits). Single source for the portal docs page — change it before changing `/v1` code. |
 | `tasks.md` | Claude's working build journal / task notes (per-iteration progress, gotchas). Not formal docs. |
 | `web/DESIGN.md` | The `web/` design-system token reference. |
 
@@ -60,9 +62,14 @@ There is **no root `package.json`** — run `npm` commands inside `backend/`, `c
   - `index.ts` — `db` client (postgres-js).
   - `migrate.ts` — applies generated migrations (`node-postgres` migrator; `npm run db:migrate`).
   - `seed.ts` — seeds `wmi_mapping` + fetches NHTSA models for ~27 makes (`npm run db:seed`).
-  - `migrations/` — generated SQL + `meta/` journal (3 migrations as of writing).
-  - `setup.sql` — full `pg_dump` of the schema (bootstrap a fresh DB by hand).
-  - `adjust.sql` — **idempotent** migration to bring an EXISTING DB up to current schema (safe to re-run; does not create tables).
+  - `migrations/` — generated SQL + `meta/` journal. `0003_*.sql` is the full **M2** additive schema
+    (all ~20 tables/enums/FKs/indexes). ⚠️ The `0000`–`0002` `.sql` files were never committed (only
+    their snapshots are), so `npm run db:migrate` can't replay history — apply via the SQL files below.
+  - `setup.sql` — full `pg_dump` of the schema (bootstrap a fresh DB by hand). **M1-era; stale for M2.**
+  - `adjust.sql` — **idempotent** M1 adjustment (columns/indexes/FK; does not create tables).
+  - `m2.sql` — **idempotent** M2 bootstrap (`CREATE TABLE/INDEX IF NOT EXISTS`, guarded enums + FKs).
+    Safe to run against prod regardless of whether a dev `db:push` already created some tables:
+    `psql "$DATABASE_URL" -f src/db/m2.sql`. This is the recommended way to apply M2 to an existing DB.
 - `controllers/` — `vinController.ts` (scan/log/verify/specs/conflicts/resolve/draft/images), `adminController.ts` (WMI management).
 - `routes/` — `vinRoutes.ts` (`/api/v1/vin/*`), `adminRoutes.ts` (`/api/v1/admin/*`).
 - `middleware/`
@@ -98,6 +105,8 @@ For an existing/production DB, prefer the idempotent `adjust.sql` or generated m
 - `SERPER_API_KEY` — Serper key (image search).
 - `FRONTEND_URL` — comma-separated allowed CORS origins / better-auth trusted origins (required; throws at boot if empty). Trailing slashes are stripped before matching.
 - `PORT` — server port (default 3000).
+
+M3 (the public API platform) adds Chapa + public-URL vars — see `claude.milestone3.md` §11.
 
 ---
 
@@ -184,10 +193,14 @@ Three distinct shapes from `processVin`:
 Frontend render rule: `hit` → show specs/car; else `promptAdmin` → show form. Don't branch on
 the presence of `hardware_specs` or on `suggestedModels`.
 
+⚠️ These shapes are **internal-only**. The public M3 `/v1/decode` endpoint has its own flat,
+versioned envelope (`API_REFERENCE.md`) — never leak `hit`/`patientExists`/`promptAdmin` there.
+
 ## Backend API surface
 
 All app routes live under `/api/v1` and are gated by **our own** middleware (better-auth only
-guards `/api/auth/*`). Roles allowed are in parentheses.
+guards `/api/auth/*`). Roles allowed are in parentheses. (M3 adds the keyed public surface at
+`/v1` — the one deliberate exception to the `/api/*` rule; see the Milestone 3 section.)
 
 **Public (no auth):**
 
@@ -198,6 +211,7 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
 - `POST /scan` — decode a VIN (`requireAuth` — any logged-in user).
 - `POST /verify` — submit verified specs for `(wmi, vds_code)`; logs to `verification_log`, upserts cache (super_admin, garage_admin, diagnostician).
 - `POST /log` — save a verified vehicle to the ledger AND seed the shared cache (super_admin, garage_admin, diagnostician).
+- `POST /bulk-log` — record MANY VINs at once (≤100): decodes each server-side and auto-records the ones whose model is ALREADY known (cache/exact hit) — no AI, no cost — reporting per-VIN `added`/`exists`/`needs_verification`/`invalid`. Shares `writeLedgerRecord` with `/log` (super_admin, garage_admin, diagnostician).
 - `PATCH /ledger/:vin` — edit one ledger row's identity fields (make/model/year/image); leaves cache key + shared specs untouched (super_admin, garage_admin, diagnostician).
 - `PATCH /specs` — edit the SHARED specs for a `(wmi, vds_code)`; updates the cached blob and every ledger row of that model (super_admin, garage_admin, diagnostician).
 - `GET /conflicts` — cache rows flagged `status = 'conflict'`, joined with their proposals (super_admin).
@@ -220,24 +234,38 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
 - `app.disable("x-powered-by")` — don't advertise the framework.
 - `app.set("trust proxy", 1)` — one proxy hop (cPanel/LiteSpeed) so `req.ip` is the real client; without it `express-rate-limit` throws `ERR_ERL_UNEXPECTED_X_FORWARDED_FOR`.
 - `authLimiter` — 30 req / 15 min on `/api/auth/sign-in` + `/api/auth/sign-up`, with
-  `skipSuccessfulRequests` so only FAILED attempts count (a shared/carrier-NAT IP can't lock
-  itself out by signing in normally). Deliberately NOT on get-session.
+  `skipSuccessfulRequests` so only FAILED attempts count (a garage/carrier-NAT sharing one IP can't
+  lock itself out by signing in normally). Deliberately NOT on get-session.
 - **better-auth has its OWN rate limiter, and it is production-only** (`enabled ?? isProduction`).
-  Its built-in rule is **3 req / 10 s** for any `/sign-in*` or `/sign-up*` path — untouched, dev
-  looks fine while the hosted app 429s real users after three attempts. `auth.ts` sets an explicit
-  `rateLimit` (10/60 s). The 429 body is `{ message }` (better-auth), not `{ error }`.
-- **better-auth reads the client IP from headers, not from Express.** With no forwarded
-  `X-Forwarded-For` it buckets every visitor under one `no-trusted-ip` key (a site-wide login
-  lockout); a middleware copies the trusted `req.ip` into that header when absent.
-- **All CORS origins live in `utils/origins.ts`**, shared by `cors()` and better-auth's
-  `trustedOrigins`; `www.` is treated as interchangeable with the apex host.
-- **Preflight (`OPTIONS`) is answered before `cors()`/the limiters**, so an untrusted origin gets a
-  clean 204 instead of a 404, and can't consume an `authLimiter` slot.
+  Its built-in special rule is **3 req / 10 s** for any `/sign-in*` or `/sign-up*` path — untouched
+  that means dev looks fine while the hosted app 429s real users after three attempts, and (if it
+  can't resolve a client IP) after three attempts by *anyone*. `auth.ts` now sets an explicit
+  `rateLimit` (10/60 s on those two paths) plus `advanced.ipAddress.ipAddressHeaders` — never delete
+  those and assume "it works locally". The 429 body is `{ message }` (better-auth), not `{ error }`.
+- **better-auth reads the client IP from headers, not from Express.** If the proxy forwards no
+  `X-Forwarded-For`, it can't identify anyone and collapses every visitor into one shared
+  `no-trusted-ip` bucket (a site-wide login lockout). A middleware before the auth handler copies
+  the already-correct `req.ip` (thanks to `trust proxy`) into `x-forwarded-for` when absent. It logs
+  the symptom: `Rate limiting could not determine a client IP`.
+- **All CORS origins live in `utils/origins.ts`** (`allowedOrigins` / `isAllowedOrigin` /
+  `trustedOrigins`), shared by the `cors()` middleware AND better-auth's `trustedOrigins` so the two
+  can't drift. `www.` is treated as interchangeable with the apex host because cPanel serves the SPA
+  on both `ethiovin.…` and `www.ethiovin.…` — without that, the www host had every auth call
+  CORS-blocked ("Network error") while the apex worked.
+- **Preflight (`OPTIONS`) is answered explicitly BEFORE `cors()` and the limiters.** Previously a
+  request from an untrusted origin fell through to the 404 handler with no CORS headers, and the
+  failed preflight still consumed an `authLimiter` slot — so a few page loads from the wrong host
+  could lock sign-in out for everyone on that IP.
+- `toNodeHandler(auth)` bypasses our `errorHandler`, so `auth.ts` sets `onAPIError.onError` to
+  timestamp-log every auth failure; without it a broken sign-in is a bare 500 with an empty body and
+  no trace outside cPanel's stderr.
 - `apiLimiter` — 100 req / 15 min on `/api/v1/vin/*`.
 - `externalApiLimiter` — 30 req / 15 min on the paid Gemini/Serper routes (`generate-draft`, `images`).
 - `express.json({ limit: "100kb" })`; the better-auth raw-body handler runs BEFORE `express.json()`.
   The auth handler matches `req.url === "/api/auth"` or the `"/api/auth/"` prefix (not a bare
   `startsWith("/api/auth")`, which would also catch unrelated paths like `/api/auth-status`).
+  (M3 adds a second raw-body route registered the same way: the Chapa webhook — see
+  `claude.milestone3.md` §7.)
 
 ### Dependency / vulnerability posture
 
@@ -287,6 +315,9 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
     `UnknownVehicleNotice` on a miss and a read-only detail page — never a form that would 403.
   - `canVerify`'s role list MUST mirror the backend gates in `vinRoutes.ts`; if you change one,
     change both.
+- **M3 adds a second, disjoint identity channel:** API keys for `/v1` (hashed, resolved by
+  `requireApiKey`, identity = `req.apiKey.ownerId`). `/v1` never reads sessions; `/api/v1/dev/*`
+  never accepts API keys. Detail in `claude.milestone3.md` §4–§5.
 
 ---
 
@@ -308,9 +339,12 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
 
 ### Layout (`client/src/`)
 
-- `main.tsx` / `App.tsx` — root + routing. `App` reads the session; renders `LoginPage` if
-  signed out, otherwise the router. Routes: `/` → redirect `/scan`; `/scan` (`ScannerPage`);
-  `/history/:vin` (`HistoryPage`); `/admin` (`AdminDashboard`, super_admin only); `*` → `/scan`.
+- `main.tsx` / `App.tsx` — root + routing. The router is ALWAYS mounted (public + app routes).
+  Routes: `/` → **public `LandingPage`** (signed-in users redirect to `/scan`); `/login`
+  (`LoginPage`; signed-in → `/scan`); `/scan` (`ScannerPage`), `/history/:vin` (`HistoryPage`),
+  `/admin` (`AdminDashboard`, super_admin) are **auth-guarded** (signed-out → `/login`); `*` →
+  `/` when signed out, `/scan` when signed in. (Was previously "render `LoginPage` if signed out";
+  changed so the marketing site at `ethiovin.senaycreatives.com` explains the product first.)
 - `lib/auth-client.ts` — better-auth client instance.
 - `lib/constants.ts` — `IMPORT_COUNTRIES`, `DEFAULT_MANUFACTURERS` (UI fallback lists).
 - `lib/roles.ts` — `VERIFIER_ROLES` + `canVerify(role)`: the client-side "who can write" check
@@ -322,7 +356,11 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
   - `vinService.ts` — typed wrappers + the response interfaces (`ScanResponse` union: `ScanLedgerHit | ScanCacheHit | ScanMiss`).
   - `adminService.ts` — WMI admin calls.
 - `pages/`
-  - `LoginPage.tsx` — combined sign-in / sign-up (min 8-char password; redirects to `/` on success).
+  - `LandingPage.tsx` — public marketing/landing page at `/` (Ethiopia-focused: import origins,
+    common makes, the 4-step decode process, a Developers section + `curl` sample, inline SVG car
+    art — no external image assets). Routes to `/login`. First thing a signed-out visitor sees.
+  - `LoginPage.tsx` — combined sign-in / sign-up (min 8-char password; redirects to `/scan` on
+    success; has a "← Back to home" link to `/`).
   - `ScannerPage.tsx` — owns scan state; routes ledger hits to the detail page, cache hits to a
     "record this VIN" detail view. On a **miss it branches by role** (`canVerify`): verifier roles
     get the full `VerificationForm`; read-only roles (`user`/`insurance`) get `UnknownVehicleNotice`
@@ -374,6 +412,9 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
   wmi/vds/vis/plant/country, `hardware_specs` jsonb, `scannedBy` FK → `user.id`, timestamps. ("Brain 1".)
 - better-auth tables: `user` (with custom `role` enum + ban fields), `session`, `account`, `verification`.
 
+M3 adds six additive tables (`api_key`, `api_request_log`, `api_idempotency`, `promo_code`,
+`promo_redemption`, `credit_purchase`) — full Drizzle definitions in `claude.milestone3.md` §3.
+
 ## AI spec drafts (`services/aiService.ts`)
 
 - Model `gemini-2.5-flash`, `temperature: 0.1`, `responseMimeType: "application/json"` with a
@@ -394,6 +435,10 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
 - Passenger/LiteSpeed restart trick: write **changing** content to `backend/tmp/restart.txt`
   (an empty `touch` would be skipped by the FTP delta-sync), refreshing its mtime to force a restart.
 - DB migrations are NOT run by CI — apply them manually (`adjust.sql` / generated migrations).
+- **`deploy-client.yml` (client-only):** a SECOND workflow that FTPs **only** `client/dist/` →
+  `/public_html/ethiovin/`, triggered by `client/**` pushes to `milestone-2` (+ manual dispatch).
+  It exists so the public landing page can ship from `milestone-2` WITHOUT a full `main` deploy
+  (which would also push the not-yet-migrated M2/M3 backend). Untouched: backend + `web/`.
 
 ---
 
@@ -404,7 +449,9 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
 - Wrap multi-step writes in `db.transaction`.
 - Validate every request body with a Zod schema from `utils/validation.ts`; throw `AppError`
   (or let Zod throw) and let the central `errorHandler` shape the response.
-- Keep error responses as `{ error: "..." }` with appropriate status codes.
+- Keep error responses as `{ error: "..." }` with appropriate status codes. (Exception: the M3
+  public `/v1` surface has its own structured envelope `{ error: { code, message } }` with a
+  router-level handler — the two shapes are separate frozen contracts; never merge them.)
 - On the client, surface errors via `<Banner variant="error">` and the `ApiError` message — never `alert()`.
 
 ## Debugging notes
@@ -449,3 +496,48 @@ Postgres + better-auth (extended, not rewritten).
 **The detail lives in `claude.milestone2.md`** — new tables, middleware (`requireOrg`/`requireTier`/
 `audit`), services (trust/credit/event-spine/decode/health/payment/settings), routes, the design
 system, and stubs/handoffs. Read that file before touching M2 code. See also the Documentation map below.
+
+---
+
+## Milestone 3 — the public API platform (built on branch `milestone-2`)
+
+**Status:** backend `/v1` API platform + `web/` developer portal are **shipped** (T1–T13; see
+`claude.report.md` for the per-task rundown and the launch/handoff checklist). Concrete surface:
+public `/v1` (`decode`/`decode/batch`/`account`/`usage`/`health`), portal
+`/api/v1/dev/*` (keys, `billing/*`, `usage/summary`, keyless `demo` + `demo/:vin`), admin
+promo/grant/credits-lookup/**pricing**/key-limit on `/api/v1/admin/*`, and `web/` pages
+`/developers`, `/developers/docs`, `/dashboard/api`, `/admin/credits`. Schema applied via
+`backend/src/db/m3.sql` (idempotent) or migration `0004`.
+
+**Pricing is runtime-editable, not a code constant.** Credit-pack prices + the signup-grant
+size live in `app_settings["pricing"]` and are read through `services/pricingService.ts`;
+`lib/pricing.ts` only holds the `DEFAULT_PRICING` fallback for a fresh DB. A super_admin edits
+them live via `GET`/`PATCH /api/v1/admin/pricing` (the `/admin/credits` UI) — no redeploy. So
+the earlier "pricing sign-off" and "swap the demo VINs" handoffs are **closed**: demo VINs now
+come from real cached ledger rows, and prices are adjustable in-product.
+
+M3 turns the decode engine into a standalone, sellable developer product: keyed access to a
+public **`POST /v1/decode`**, prepaid **credit metering** (1 credit = one decode that returns
+data; parse-only misses and invalid VINs are free), per-key rate limits, **Chapa checkout**
+(ETB) for credit packs, **promo codes**, and a developer **landing page + key/usage/billing
+dashboard in `web/`**. Same Express app, same Postgres, same monorepo — public routes mount at
+`/v1` (the one deliberate exception to the `/api/*` rule; host-agnostic, so an
+`api.ethiovin.com` subdomain can point at the same app later), portal routes at `/api/v1/dev/*`.
+
+Hard rules (the M3 equivalents of the auth conventions):
+
+- API keys are stored **hashed (SHA-256), shown once**, and looked up by hash. Never log a raw key.
+- **`/v1` never reads sessions; `/api/v1/dev/*` never accepts API keys** — two disjoint identity
+  channels. Charging identity is `req.apiKey.ownerId`, resolved server-side, never a header.
+- There is **ONE credit balance per account** — M3 spends/grants through the M2 ledger via
+  `services/creditBridge.ts`. Never create a second wallet store.
+- Only decodes that return data are charged, the charge is a guarded conditional decrement, and
+  **paid data is never returned on a failed charge**.
+- `/v1` responses are a **stable, versioned public contract** (`API_REFERENCE.md` is its source
+  of truth) — never leak the internal `/scan` shapes into it.
+
+**The detail lives in `claude.milestone3.md`** — new tables (`api_key`, `api_request_log`,
+`api_idempotency`, `promo_code`, `promo_redemption`, `credit_purchase` + idempotent `m3.sql`),
+the `/v1` pipeline and limiters, the charging law, Chapa webhook rules (raw-body + verify-API +
+replay guards), promo mechanics, portal/landing specs, the failure registry, and the T1–T14
+build order. Read that file before touching M3 code.

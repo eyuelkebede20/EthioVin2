@@ -1,8 +1,83 @@
 # tasks.md — Claude's working note-taker / task journal
 
 > My scratch + progress notes (formerly note.claude.md). Not user-facing docs — the formal docs are
-> `CLAUDE.md`, `claude.milestone2.md`, `MILESTONE_2_PLAN.md`, `claude.report.md`. Keep per-task
-> progress, decisions, and gotchas here. Plan source: `MILESTONE_2_PLAN.md`; decisions also in memory.
+> `README.md` (human front door), `CLAUDE.md`, `claude.milestone2.md`, `MILESTONE_2_PLAN.md`,
+> `claude.report.md`. Keep per-task progress, decisions, and gotchas here. Plan source:
+> `MILESTONE_2_PLAN.md`; decisions also in memory.
+
+---
+
+## ▶ WHAT'S LEFT — actionable tracker (2026-07-17)
+
+State: M1/M2/M3 all code-complete on `milestone-2`. This is the current forward-looking list;
+the dense build journal + launch runbook (L1–L8) are below and remain authoritative for detail.
+
+### Documentation (the gap the review surfaced)
+- [x] **Root `README.md`** — human-facing front door (what/why, quickstart, architecture, env,
+  API pointer, deploy, doc map). Written 2026-07-17. The internal AI docs were thorough but
+  fragmented; there was no single entry point for a human dev. **CLOSED.**
+- [x] Documentation map updated to list `README.md` first (in README + this file).
+
+### Bulk add — DONE 2026-07-19
+- [x] **`POST /api/v1/vin/bulk-log`** (verifier roles): paste ≤100 VINs → auto-records every one
+  whose model is already known (cache/exact hit) using the shared `writeLedgerRecord` (extracted
+  from `saveVehicleToLedger`), reports `added`/`exists`/`needs_verification`/`invalid` per VIN. No AI cost.
+- [x] Client: `/bulk` page (`BulkAddPage`, verifier-gated) — paste box, live VIN count, results table
+  with status chips + "verify →" links for unknowns; "Bulk add" nav tab. `bulkLog` API wrapper.
+- [x] **Proven end-to-end** on a throwaway DB: seed 1 BYD model → bulk [sibling, same, unknown, bad]
+  → summary `added 1 / exists 1 / needs_verification 1 / invalid 1`. Backend typecheck+build+test +
+  client tsc + build clean.
+- [ ] Follow-up (needs infra decision): durable **photo storage** (store images server-side instead of
+  hotlinking) so bulk-added + verified cars keep their photos. Pairs with the image-rot fix.
+
+### The one real remaining FEATURE
+- [x] **`POST /v1/decode/batch`** (L8) — DONE 2026-07-17. Replaced the `501` stub with the real
+  endpoint: 1..50 VINs, each decoded + charged INDEPENDENTLY via the same charging law as
+  `/decode` (hit=1 credit, parse-only/invalid free), partial results (per-VIN error envelopes),
+  batch-level `Idempotency-Key`, sequential guarded charges (can't overspend). Extracted a shared
+  `decodeCore` so single + batch share ONE decode path. `invalid_request` (422) added for a
+  malformed batch body. Docs synced (`API_REFERENCE.md`), unit test for the schema, smoke-script
+  batch checks added. Backend typecheck + build + `npm test` (8 pass) clean.
+
+### Chapa billing — test-mode ready (2026-07-17)
+- [x] Reviewed the live Chapa integration against developer.chapa.co — `initialize`/`verify`/webhook
+  all match the current contract (dual-header HMAC: `chapa-signature`=HMAC(secret,secret),
+  `x-chapa-signature`=HMAC(secret,payload); we accept either).
+- [x] **Fixed a real bug:** `return_url` was built from `PUBLIC_API_BASE_URL` (API origin) but
+  `/dashboard/api` is a `web/` route → post-checkout redirect 404'd. Now uses new `PUBLIC_WEB_URL`
+  (portal origin), fallback to FRONTEND_URL[0] then API base.
+- [x] Doc-aligned enhancements: branded `customization` (title/description) + optional
+  `phone_number`/`callback_url` on initialize; `isTestMode()` (CHASECK_TEST- detection) surfaced as
+  `test_mode`/`billing_enabled` on `/billing/packs` + `/billing/checkout`; portal Billing tab shows a
+  **sandbox badge** with the test card/number.
+- [x] Full test-mode walkthrough in `LAUNCH.md` ("Testing Chapa in test mode") — test key, test
+  cards/numbers, the **return-poll settles without a public webhook** (local testing needs no tunnel),
+  optional webhook-via-tunnel, going live. Backend typecheck+build+tests + web typecheck clean.
+- [x] **Zero-signup mock mode:** `BILLING_MOCK_MODE=1` (with no real Chapa key) simulates the whole
+  buy→settle→credit flow locally — no Chapa account needed. Gated so it can NEVER run in prod (a real
+  key always overrides). Unit-tested. Chapa docs confirm: test mode needs only a free account, not a
+  registered business (compliance gates live mode only).
+- [x] **Proven end-to-end (2026-07-18):** ran the whole flow via API on an isolated throwaway DB
+  (never prod) — signup grant 25 → buy 200-credit pack (mock) → balance 225 → idempotent re-settle
+  stays 225. Test DB dropped after.
+
+### Push + merge status (2026-07-18)
+- [x] All 5 commits **pushed to `origin/milestone-2`** (docs, batch, LAUNCH, Chapa test-mode, mock).
+- [x] Prod probe: M1 API live (`/health` 200); `/v1` NOT deployed (404). So merge is gated on L1.
+- [ ] **DECISION (user): schema-first, then merge.** Next: user applies `m2.sql`+`m3.sql` to the
+  **prod** DB (L1) → confirms → then merge `milestone-2 → main`. Local `.env` points at localhost, so
+  the prod schema apply is on the user's side (cPanel phpPgAdmin or remote psql).
+
+### Launch — needs prod creds / operator's hands (detail in "M3 LAUNCH plan" below)
+- [ ] L1 apply `m2.sql` (M1 prod predates M2) + `m3.sql` to prod DB  ← **the gate before merge**
+- [ ] L2 set prod env (`CHAPA_SECRET_KEY`, `CHAPA_WEBHOOK_SECRET`, `PUBLIC_API_BASE_URL`, `FRONTEND_URL`)
+- [ ] L3 pin Passenger to 1 instance (in-memory rate limiters)
+- [ ] L4 merge `milestone-2` → `main` (fires full CI deploy — review the additive diff first)
+- [ ] L5 live smoke test (`npm run smoke` + manual 402 path + `RUN_DB_TESTS=1 npm test` on throwaway DB)
+- [ ] L6 real Chapa test-mode payment end-to-end (checkout → webhook grants once → replay no-op)
+- [ ] L7 ops: cron `npm run logs:prune`, seed a launch promo, confirm `/developers` renders live packs
+
+---
 
 ## Post-loop additions (2026-06-25)
 - Super_admin payments toggle shipped (app_settings + settingsService; /payments/config + /admin/settings;
@@ -172,3 +247,79 @@ Then WIND DOWN the loop (frontend core + backend feature-complete): do a final w
   leave a short claude.report.md progress report (milestone asked for it), and STOP scheduling new
   iterations. Summarize remaining handoffs: cd web && npm install; DB migration (db:generate); real
   ETB provider keys; T12 pool size raise. Do NOT keep looping after the wrap — end cleanly.
+
+---
+
+## M3 wrap plan (2026-07-11) — build one by one, per user
+
+Backend `/v1` API platform (T1–T9 + T14 partial) is DONE, typechecks + bundles, pushed to
+`milestone-2`. Remaining, in order:
+
+- [x] **Step 1 — web/ developer portal (T10–T12)** — DONE. Dashboard (keys/usage/billing),
+  landing (+ live demo), docs (renders API_REFERENCE.md via prebuild copy). Backend added
+  `GET /dev/usage/summary` + keyless `GET /dev/demo/:vin`. web `tsc` + `next build` clean (21 routes).
+  - `/dashboard/api`: Keys tab (create modal w/ show-once key + copy + "won't see again"
+    warning; revoke), Usage tab (daily decodes/hit-ratio/credits from `/dev/usage/summary`
+    or `/v1/usage`), Billing tab (balance, packs → Chapa checkout, promo input, history).
+  - `/developers`: landing (hero + free-key CTA, canned-VIN live demo, how-it-works,
+    why-not-a-global-decoder, pricing from `/billing/packs`, curl/Node/Python samples, FAQ).
+  - `/developers/docs`: render repo-root `API_REFERENCE.md` at build time (single source).
+  - Follow `web/DESIGN.md` tokens; no new design system. Needs `GET /dev/usage/summary`
+    (add to backend) + a canned-VIN demo route (server, per-IP limited, no credits).
+- [x] **Step 2 — failure-registry tests (T13)** — DONE. `npm test` (node:test via tsx):
+  unit suite (key format/hash, webhook HMAC verify, promo non-ambiguous codes, pricing, ids,
+  parseVin I/O/Q) 7 pass. DB-integration (wallet race → never negative, charge law, hasGrantRef)
+  behind `RUN_DB_TESTS=1` so they never touch the real cPanel DB by accident — 4 skipped here.
+  - wallet race → never negative; no `specs` on 402; parse-only `charged:0`; 402≠429;
+    webhook replay is a no-op; promo double-redeem blocked; invalid VIN free.
+- [x] **Step 3 — verify backend live** — DONE (read-only smoke test against the cPanel DB).
+  Booted the server; found + fixed a real runtime-only bug typecheck missed: express-rate-limit
+  v8 rejects custom keyGenerators using `req.ip` (ERR_ERL_KEY_GEN_IPV6) — wrapped with
+  `ipKeyGenerator`. Verified: `/v1/health` ok; keyless `POST /v1/decode` → 401 public envelope;
+  live `GET /api/v1/dev/demo/:vin` returned a correct /v1 envelope (parseVin + decodeVinYear +
+  wmi_mapping make resolution end-to-end); `/dev/billing/*` → 401 (session-gated). No writes made.
+  HANDOFF (needs real creds / would write to prod): key create → charged decode → 402 path;
+  Chapa checkout + webhook. Run `RUN_DB_TESTS=1 npm test` against a throwaway DB for the money tests.
+- [x] **Step 4 — wrap** — DONE. CLAUDE.md M3 section: corrected branch (built on milestone-2) +
+  shipped-status/surface summary. claude.report.md: T10–T13 shipped + remaining handoffs
+  (T14 launch, interactive Chapa/charge smoke test, pricing sign-off, real demo VINs). Pushed.
+
+---
+
+## M3 LAUNCH plan (2026-07-16) — take the API live, one step at a time
+
+Everything M3 is code-complete on `milestone-2` but **nothing is in prod** (branch unmerged).
+Two post-report handoffs are already closed in code: **pricing is now runtime-editable**
+(`app_settings["pricing"]` via `services/pricingService.ts`, edited at `/admin/pricing` /
+`/admin/credits`), and the **landing demo VINs are real** (`GET /api/v1/dev/demo` pulls cached
+ledger rows). Rate-limiter decision: **keep the in-memory limiters** (no Redis) — they suit
+cPanel shared hosting; pin Passenger to a single instance so the per-process counters stay exact.
+
+Steps in order (☑ = done in-repo this session; ☐ = needs prod creds / your hands):
+
+- [x] **L0 — doc sync + tooling.** CLAUDE.md + claude.milestone3.md now describe runtime pricing,
+  the new `/admin/pricing`+`/admin/credits/lookup`+`/dev/demo` endpoints, and the closed handoffs.
+  Added `backend/scripts/smoke-v1.mjs` + `npm run smoke` (scripts the report's "interactive smoke
+  test": health → keyless 401 envelope → free invalid VIN → charged cached VIN → balance −1 →
+  idempotent replay; prints the manual 402 step it can't self-run).
+- [ ] **L1 — apply schema to prod.** `psql "$DATABASE_URL" -f backend/src/db/m3.sql` (idempotent;
+  M2's `m2.sql` first if that DB predates M2). Do NOT `db:push` against prod.
+- [ ] **L2 — set prod env** (`backend/.env`): `CHAPA_SECRET_KEY`, `CHAPA_WEBHOOK_SECRET`,
+  `PUBLIC_API_BASE_URL`, and `FRONTEND_URL` incl. the web origin. Missing Chapa vars → billing 503
+  (decode still works), so the API can go live before payments are wired.
+- [ ] **L3 — pin Passenger to 1 instance** (shared-hosting limiter accuracy). cPanel "Setup Node.js
+  App": startup file `dist/index.js`; if the plan allows it, set `PassengerMaxPoolSize 1` /
+  `PassengerMinInstances 1`. Leave `DB_POOL_MAX` default (5) — fine within shared-host conn caps.
+- [ ] **L4 — merge `milestone-2` → `main`** to fire CI (builds backend bundle + `web/` standalone,
+  FTP-deploys both). Review the diff first; M2+M3 are all additive.
+- [ ] **L5 — smoke test the live API.** Create a throwaway key in `/dashboard/api`, grab a demo VIN
+  from `GET /api/v1/dev/demo`, then `BASE_URL=… API_KEY=… CACHED_VIN=… npm run smoke`. Manually
+  confirm the 402 path (drain a key to 0 → decode → 402 with no `specs`). Also run
+  `RUN_DB_TESTS=1 npm test` against a throwaway DB for the wallet-race / charging-law suites.
+- [ ] **L6 — real Chapa test-mode payment** end-to-end: checkout → Chapa → webhook grants once →
+  balance rises; replay the webhook and confirm it's a no-op.
+- [ ] **L7 — ops:** cron `npm run logs:prune` (180-day retention); seed a launch promo via
+  `POST /api/v1/admin/promo`; confirm `/developers` renders live packs from `/billing/packs`.
+- [x] **L8 (next feature):** `POST /v1/decode/batch` — IMPLEMENTED 2026-07-17 (see the
+  "What's left" tracker at the top of this file). Was a 501 stub; now up to 50 VINs, charged
+  per VIN, partial results, batch-level idempotency.

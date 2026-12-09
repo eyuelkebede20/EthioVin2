@@ -237,14 +237,230 @@ export interface Organization {
   country: string | null;
   city: string | null;
   status: string;
+  createdAt?: string;
+}
+
+export interface OrgListItem extends Organization {
+  memberCount: number;
+  activeAgreements: number;
+}
+
+export interface OrgMember {
+  id: string;
+  userId: string;
+  orgRole: string;
+  createdAt: string;
+  email: string | null;
+  name: string | null;
+}
+
+export interface AgreementRow {
+  id: string;
+  orgId: string;
+  scope: Record<string, unknown>;
+  acceptedBy: string;
+  acceptedAt: string;
+  status: string;
+  revokedAt: string | null;
+}
+
+export interface OrgDetail {
+  org: Organization;
+  members: OrgMember[];
+  agreements: AgreementRow[];
+}
+
+export interface Contributor {
+  userId: string;
+  score: string; // numeric — percentage 0–100
+  updatedAt: string;
+  email: string | null;
+  name: string | null;
+}
+
+export interface FieldClaim {
+  id: string;
+  flagId: string | null;
+  value: string;
+  userId: string | null;
+  email: string | null;
+  createdAt: string;
+}
+
+export interface DataFlag {
+  id: string;
+  vin: string;
+  field: string;
+  status: "open" | "corroborating" | "resolved" | string;
+  entriesCount: number;
+  resolvedValue: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+  claims: FieldClaim[];
 }
 
 export const adminApi = {
   getAnalytics: () => api<Analytics>("/api/v1/admin/analytics", { cache: "no-store" } as RequestInit),
   getSettings: () => api<{ paymentsEnabled: boolean }>("/api/v1/admin/settings", { cache: "no-store" } as RequestInit),
   updateSettings: (body: { paymentsEnabled?: boolean }) => api<{ success: boolean; paymentsEnabled: boolean }>("/api/v1/admin/settings", { method: "PATCH", body: JSON.stringify(body) }),
+  listOrgs: () => api<OrgListItem[]>("/api/v1/admin/orgs", { cache: "no-store" } as RequestInit),
+  getOrg: (id: string) => api<OrgDetail>(`/api/v1/admin/orgs/${id}`, { cache: "no-store" } as RequestInit),
   createOrg: (body: { name: string; type: string; country?: string; city?: string }) => api<Organization>("/api/v1/admin/orgs", { method: "POST", body: JSON.stringify(body) }),
   addOrgMember: (body: { orgId: string; email: string; orgRole?: string }) => api<{ id: string }>("/api/v1/admin/orgs/members", { method: "POST", body: JSON.stringify(body) }),
   createAgreement: (body: { orgId: string; scope: Record<string, unknown> }) => api<{ id: string }>("/api/v1/admin/agreements", { method: "POST", body: JSON.stringify(body) }),
   revokeAgreement: (id: string) => api<{ success: boolean }>(`/api/v1/admin/agreements/${id}/revoke`, { method: "PATCH" }),
+  listContributors: () => api<Contributor[]>("/api/v1/admin/contributors", { cache: "no-store" } as RequestInit),
+  listFlags: () => api<DataFlag[]>("/api/v1/admin/flags", { cache: "no-store" } as RequestInit),
+
+  // --- M3 credit + promo management (super_admin) ---
+  lookupCredits: (q: { email?: string; ownerId?: string }) => {
+    const qs = new URLSearchParams(q.ownerId ? { ownerId: q.ownerId } : { email: q.email ?? "" }).toString();
+    return api<CreditLookup>(`/api/v1/admin/credits/lookup?${qs}`, noStore);
+  },
+  grantCredits: (body: { email?: string; ownerId?: string; amount: number; note?: string }) =>
+    api<{ ownerId: string; granted: number; balance: number }>("/api/v1/admin/credits/grant", { method: "POST", body: JSON.stringify(body) }),
+  listPromos: () => api<{ promos: PromoRow[] }>("/api/v1/admin/promo", noStore),
+  createPromo: (body: { code?: string; credits: number; maxRedemptions?: number; perAccountLimit?: number; expiresAt?: string; note?: string }) =>
+    api<PromoRow>("/api/v1/admin/promo", { method: "POST", body: JSON.stringify(body) }),
+  updatePromo: (id: string, status: "active" | "disabled") => api<PromoRow>(`/api/v1/admin/promo/${id}`, { method: "PATCH", body: JSON.stringify({ status }) }),
+  getPricing: () => api<AdminPricing>("/api/v1/admin/pricing", noStore),
+  updatePricing: (body: AdminPricing) => api<AdminPricing>("/api/v1/admin/pricing", { method: "PATCH", body: JSON.stringify(body) }),
+};
+
+export interface AdminCreditPack {
+  packId: string;
+  credits: number;
+  priceEtb: number;
+  note: string;
+}
+export interface AdminPricing {
+  packs: AdminCreditPack[];
+  signupGrantCredits: number;
+}
+
+export interface CreditLedgerEntry {
+  delta: number;
+  reason: string;
+  ref: string | null;
+  balance_after: number;
+  created_at: string;
+}
+export interface CreditLookup {
+  user: { id: string; email: string; name: string };
+  balance: number;
+  recent: CreditLedgerEntry[];
+}
+export interface PromoRow {
+  id: string;
+  code: string;
+  credits: number;
+  maxRedemptions: number | null;
+  redeemedCount: number;
+  perAccountLimit: number;
+  startsAt: string | null;
+  expiresAt: string | null;
+  status: "active" | "disabled";
+  note: string | null;
+  createdAt: string;
+}
+
+// --- M3 developer portal (session-authed) — API keys, usage, billing ---------
+
+export interface ApiKeyRow {
+  id: string;
+  name: string;
+  prefix: string;
+  last4: string;
+  status: "active" | "revoked";
+  rate_limit_per_min: number;
+  last_used_at: string | null;
+  expires_at: string | null;
+  created_at: string;
+  revoked_at: string | null;
+}
+export interface CreatedKey {
+  id: string;
+  name: string;
+  key: string; // raw — shown ONCE
+  prefix: string;
+  last4: string;
+  rate_limit_per_min: number;
+  created_at: string;
+  signup_grant_credits: number;
+}
+export interface CreditPackRow {
+  pack_id: string;
+  credits: number;
+  price_etb: number;
+  note: string;
+}
+export interface PurchaseRow {
+  tx_ref: string;
+  pack_id: string;
+  credits: number;
+  amount_etb: string;
+  status: "pending" | "paid" | "failed";
+  created_at?: string;
+  paid_at: string | null;
+  balance?: number;
+}
+export interface UsageDay {
+  date: string;
+  decodes: number;
+  hits: number;
+  credits_spent: number;
+}
+export interface UsageSummary {
+  balance: number;
+  since: string;
+  days: UsageDay[];
+  totals: { decodes: number; hits: number; credits_spent: number; hit_ratio: number };
+}
+export interface BillingHistory {
+  balance: number;
+  purchases: PurchaseRow[];
+  promo_redemptions: Array<{ code: string; credited: number; created_at: string }>;
+  grants: Array<{ credits: number; kind: string; created_at: string }>;
+}
+
+export const devApi = {
+  listKeys: () => api<{ keys: ApiKeyRow[] }>("/api/v1/dev/keys", noStore),
+  createKey: (name: string) => api<CreatedKey>("/api/v1/dev/keys", { method: "POST", body: JSON.stringify({ name }) }),
+  revokeKey: (id: string) => api<{ id: string; status: string }>(`/api/v1/dev/keys/${id}`, { method: "DELETE" }),
+  usageSummary: () => api<UsageSummary>("/api/v1/dev/usage/summary", noStore),
+  packs: () => api<{ currency: string; billing_enabled: boolean; test_mode: boolean; mock_mode: boolean; packs: CreditPackRow[] }>("/api/v1/dev/billing/packs", noStore),
+  checkout: (packId: string) => api<{ checkout_url: string; tx_ref: string }>("/api/v1/dev/billing/checkout", { method: "POST", body: JSON.stringify({ packId }) }),
+  purchase: (txRef: string) => api<PurchaseRow>(`/api/v1/dev/billing/purchase/${encodeURIComponent(txRef)}`, noStore),
+  redeemPromo: (code: string) => api<{ credited: number; balance: number; code: string }>("/api/v1/dev/billing/promo", { method: "POST", body: JSON.stringify({ code }) }),
+  history: () => api<BillingHistory>("/api/v1/dev/billing/history", noStore),
+};
+
+// --- M3 landing-page live demo (public, keyless) -----------------------------
+
+export interface DemoDecode {
+  vin: string;
+  valid: boolean;
+  match: "exact" | "model" | "none";
+  parsed: { wmi: string; vds: string; vis: string; plant_code: string; model_year: number | null; country: string | null; manufacturer: string | null };
+  vehicle: { make: string | null; model: string | null; year: number | null; image_url: string | null } | null;
+  specs: Record<string, unknown> | null;
+  demo: true;
+}
+export const demoApi = {
+  vins: () => api<{ vins: string[] }>("/api/v1/dev/demo", noStore),
+  decode: (vin: string) => api<DemoDecode>(`/api/v1/dev/demo/${encodeURIComponent(vin)}`, noStore),
+};
+
+// --- Spec conflicts (super_admin) — raw joined rows from /vin/conflicts -------
+
+export interface ConflictRow {
+  vds_cache: { wmi: string; vds_code: string; spec_id: string; status: string; updated_at: string | null };
+  verification_log: { id: string; proposed_spec_id: string; admin_id: string; timestamp: string } | null;
+  vehicle_specs: { id: string; hardware_specs: Record<string, unknown> } | null;
+}
+
+export const conflictApi = {
+  list: () => api<ConflictRow[]>("/api/v1/vin/conflicts", { cache: "no-store" } as RequestInit),
+  resolve: (body: { wmi: string; vds_code: string; selected_spec_id: string }) =>
+    api<{ success: boolean }>("/api/v1/vin/resolve", { method: "POST", body: JSON.stringify(body) }),
 };
