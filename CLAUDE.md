@@ -219,7 +219,20 @@ guards `/api/auth/*`). Roles allowed are in parentheses.
   origin). Keep these two relaxed or cross-origin browser use breaks.
 - `app.disable("x-powered-by")` — don't advertise the framework.
 - `app.set("trust proxy", 1)` — one proxy hop (cPanel/LiteSpeed) so `req.ip` is the real client; without it `express-rate-limit` throws `ERR_ERL_UNEXPECTED_X_FORWARDED_FOR`.
-- `authLimiter` — 20 req / 15 min on `/api/auth/sign-in` + `/api/auth/sign-up` (blunts credential stuffing; deliberately NOT on get-session).
+- `authLimiter` — 30 req / 15 min on `/api/auth/sign-in` + `/api/auth/sign-up`, with
+  `skipSuccessfulRequests` so only FAILED attempts count (a shared/carrier-NAT IP can't lock
+  itself out by signing in normally). Deliberately NOT on get-session.
+- **better-auth has its OWN rate limiter, and it is production-only** (`enabled ?? isProduction`).
+  Its built-in rule is **3 req / 10 s** for any `/sign-in*` or `/sign-up*` path — untouched, dev
+  looks fine while the hosted app 429s real users after three attempts. `auth.ts` sets an explicit
+  `rateLimit` (10/60 s). The 429 body is `{ message }` (better-auth), not `{ error }`.
+- **better-auth reads the client IP from headers, not from Express.** With no forwarded
+  `X-Forwarded-For` it buckets every visitor under one `no-trusted-ip` key (a site-wide login
+  lockout); a middleware copies the trusted `req.ip` into that header when absent.
+- **All CORS origins live in `utils/origins.ts`**, shared by `cors()` and better-auth's
+  `trustedOrigins`; `www.` is treated as interchangeable with the apex host.
+- **Preflight (`OPTIONS`) is answered before `cors()`/the limiters**, so an untrusted origin gets a
+  clean 204 instead of a 404, and can't consume an `authLimiter` slot.
 - `apiLimiter` — 100 req / 15 min on `/api/v1/vin/*`.
 - `externalApiLimiter` — 30 req / 15 min on the paid Gemini/Serper routes (`generate-draft`, `images`).
 - `express.json({ limit: "100kb" })`; the better-auth raw-body handler runs BEFORE `express.json()`.
