@@ -233,7 +233,32 @@ guards `/api/auth/*`). Roles allowed are in parentheses. (M3 adds the keyed publ
   origin). Keep these two relaxed or cross-origin browser use breaks.
 - `app.disable("x-powered-by")` — don't advertise the framework.
 - `app.set("trust proxy", 1)` — one proxy hop (cPanel/LiteSpeed) so `req.ip` is the real client; without it `express-rate-limit` throws `ERR_ERL_UNEXPECTED_X_FORWARDED_FOR`.
-- `authLimiter` — 20 req / 15 min on `/api/auth/sign-in` + `/api/auth/sign-up` (blunts credential stuffing; deliberately NOT on get-session).
+- `authLimiter` — 30 req / 15 min on `/api/auth/sign-in` + `/api/auth/sign-up`, with
+  `skipSuccessfulRequests` so only FAILED attempts count (a garage/carrier-NAT sharing one IP can't
+  lock itself out by signing in normally). Deliberately NOT on get-session.
+- **better-auth has its OWN rate limiter, and it is production-only** (`enabled ?? isProduction`).
+  Its built-in special rule is **3 req / 10 s** for any `/sign-in*` or `/sign-up*` path — untouched
+  that means dev looks fine while the hosted app 429s real users after three attempts, and (if it
+  can't resolve a client IP) after three attempts by *anyone*. `auth.ts` now sets an explicit
+  `rateLimit` (10/60 s on those two paths) plus `advanced.ipAddress.ipAddressHeaders` — never delete
+  those and assume "it works locally". The 429 body is `{ message }` (better-auth), not `{ error }`.
+- **better-auth reads the client IP from headers, not from Express.** If the proxy forwards no
+  `X-Forwarded-For`, it can't identify anyone and collapses every visitor into one shared
+  `no-trusted-ip` bucket (a site-wide login lockout). A middleware before the auth handler copies
+  the already-correct `req.ip` (thanks to `trust proxy`) into `x-forwarded-for` when absent. It logs
+  the symptom: `Rate limiting could not determine a client IP`.
+- **All CORS origins live in `utils/origins.ts`** (`allowedOrigins` / `isAllowedOrigin` /
+  `trustedOrigins`), shared by the `cors()` middleware AND better-auth's `trustedOrigins` so the two
+  can't drift. `www.` is treated as interchangeable with the apex host because cPanel serves the SPA
+  on both `ethiovin.…` and `www.ethiovin.…` — without that, the www host had every auth call
+  CORS-blocked ("Network error") while the apex worked.
+- **Preflight (`OPTIONS`) is answered explicitly BEFORE `cors()` and the limiters.** Previously a
+  request from an untrusted origin fell through to the 404 handler with no CORS headers, and the
+  failed preflight still consumed an `authLimiter` slot — so a few page loads from the wrong host
+  could lock sign-in out for everyone on that IP.
+- `toNodeHandler(auth)` bypasses our `errorHandler`, so `auth.ts` sets `onAPIError.onError` to
+  timestamp-log every auth failure; without it a broken sign-in is a bare 500 with an empty body and
+  no trace outside cPanel's stderr.
 - `apiLimiter` — 100 req / 15 min on `/api/v1/vin/*`.
 - `externalApiLimiter` — 30 req / 15 min on the paid Gemini/Serper routes (`generate-draft`, `images`).
 - `express.json({ limit: "100kb" })`; the better-auth raw-body handler runs BEFORE `express.json()`.

@@ -16,17 +16,12 @@ import { toNodeHandler } from "better-auth/node";
 import { auth } from "./auth.ts";
 import { attachUser, requireRole, requireOrg } from "./middleware/authMiddleware.ts";
 import { errorHandler, notFound } from "./middleware/errorHandler.ts";
+import { allowedOrigins, isAllowedOrigin } from "./utils/origins.ts";
 import "dotenv/config";
 
-// Allowed CORS origins come from FRONTEND_URL (comma-separated for multiple).
-// Trailing slashes are stripped so "https://site.com/" matches origin "https://site.com".
-const allowedOrigins = (process.env.FRONTEND_URL ?? "")
-  .split(",")
-  .map((o) => o.trim().replace(/\/+$/, ""))
-  .filter(Boolean);
-if (allowedOrigins.length === 0) {
-  throw new Error("FRONTEND_URL environment variable is required");
-}
+// Allowed CORS origins come from FRONTEND_URL (comma-separated for multiple) and
+// live in utils/origins.ts so better-auth's trustedOrigins can't drift from CORS.
+// That module throws at boot if FRONTEND_URL is empty.
 
 const app = express();
 
@@ -50,13 +45,36 @@ app.use(
   }),
 );
 
+// CORS preflight, answered explicitly BEFORE cors()/the limiters.
+//
+// Two hosted-only bugs came from letting cors() handle OPTIONS:
+//   1. An origin we don't allow (e.g. the www host) fell through to the 404
+//      handler with no CORS headers, so the browser reported the preflight as
+//      "404" instead of a clean block.
+//   2. That failed preflight still consumed an authLimiter slot (the limiter is
+//      mounted by path, and OPTIONS matches the path), so a few page loads from
+//      an untrusted host could lock sign-in out for everyone on that IP.
+// Answering here fixes both: allowed origins get the full preflight, unknown
+// origins get a bare 204 and nothing else, and no limiter is ever consulted.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (req.method !== "OPTIONS") return next();
+  // Vary is set in every case: the 204 differs per origin, so a shared cache
+  // must never replay one origin's preflight answer to another.
+  res.setHeader("Vary", "Origin");
+  const origin = req.headers.origin;
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin.replace(/\/+$/, ""));
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+    res.setHeader("Access-Control-Max-Age", "600");
+  }
+  return res.status(204).end();
+});
+
 app.use(
   cors({
-    origin: (origin, cb) => {
-      // Allow non-browser/no-Origin requests, and any configured frontend origin.
-      if (!origin || allowedOrigins.includes(origin.replace(/\/+$/, ""))) return cb(null, true);
-      return cb(null, false);
-    },
+    origin: (origin, cb) => cb(null, isAllowedOrigin(origin)),
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     // Identity must come from the better-auth session cookie, never a client
@@ -71,12 +89,33 @@ app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok" });
 });
 
+// better-auth's rate limiter reads the client IP straight from the request
+// headers, not from Express. Behind a proxy that doesn't forward
+// X-Forwarded-For it therefore can't identify anyone and falls back to ONE
+// shared bucket for every visitor ("no-trusted-ip") — so a handful of attempts
+// by any single person would 429 the entire site. Express has already resolved
+// req.ip correctly via `trust proxy`, so pass that value along when the proxy
+// gave us no header of its own. (An existing X-Forwarded-For is left untouched.)
+app.use((req: Request, _res: Response, next: NextFunction) => {
+  if (!req.headers["x-forwarded-for"] && req.ip) {
+    req.headers["x-forwarded-for"] = req.ip;
+  }
+  next();
+});
+
 // Throttle credential endpoints to blunt brute-force / credential-stuffing.
 // Scoped to sign-in/sign-up so it doesn't throttle session polling (get-session).
+//
+// `skipSuccessfulRequests` means only FAILED attempts count against the budget:
+// a household/garage/carrier-NAT sharing one public IP can no longer lock
+// itself out just by signing in normally, while password guessing is still
+// capped. The response body uses better-auth's `{ message }` shape so the
+// SPA's error banner actually shows it.
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
-  message: { error: "Too many attempts. Please try again later." },
+  max: 30,
+  skipSuccessfulRequests: true,
+  message: { message: "Too many sign-in attempts. Please wait a few minutes and try again." },
   standardHeaders: true,
   legacyHeaders: false,
 });
